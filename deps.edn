@@ -25,21 +25,23 @@
                 :static {:archive "native/libh2o_jolt.a"}}
                ;; OpenSSL, which the shim calls into. run/repl get it through
                ;; the shared library's own dependencies; these specs are what
-               ;; `jolt build` links. Homebrew's OpenSSL is keg-only, so on
-               ;; macOS the libdir is named (override it in deps.local.edn on
-               ;; an Intel Mac: /usr/local/opt/openssl@3/lib).
+               ;; `jolt build` links. The whole archives go in, copied from the
+               ;; system by the native task: jolt-crypto declares the same
+               ;; names and binds OpenSSL functions the shim never calls, and
+               ;; specs that share a name are merged, so the binary must carry
+               ;; all of OpenSSL for both to share one copy.
                {:name    "ssl"
                 :darwin  ["libssl.3.dylib" "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib"
                           "/usr/local/opt/openssl@3/lib/libssl.3.dylib"]
                 :linux   ["libssl.so.3" "libssl.so"]
-                :static  {:darwin {:lib "ssl" :libdir "/opt/homebrew/opt/openssl@3/lib"}
-                          :linux  {:lib "ssl"}}}
+                :build   "native"
+                :static  {:archive "native/openssl/libssl.a"}}
                {:name    "crypto"
                 :darwin  ["libcrypto.3.dylib" "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib"
                           "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib"]
                 :linux   ["libcrypto.so.3" "libcrypto.so"]
-                :static  {:darwin {:lib "crypto" :libdir "/opt/homebrew/opt/openssl@3/lib"}
-                          :linux  {:lib "crypto"}}}]
+                :build   "native"
+                :static  {:archive "native/openssl/libcrypto.a"}}]
 
  ;; StreamableResponseBody, so any body a Ring library hands back (a record,
  ;; a reify) can be written the way Ring's Jetty adapter writes it.
@@ -68,7 +70,18 @@
                          (when mac?
                            (some (fn [p] (when (fs/exists? (str p "/include/openssl/ssl.h")) p))
                                  ["/opt/homebrew/opt/openssl@3" "/usr/local/opt/openssl@3"
-                                  "/opt/homebrew/opt/openssl" "/usr/local/opt/openssl"])))))
+                                  "/opt/homebrew/opt/openssl" "/usr/local/opt/openssl"]))))
+                   ;; the static OpenSSL archives `jolt build` links: from
+                   ;; OPENSSL_ROOT_DIR/Homebrew when known, else wherever the C
+                   ;; compiler finds them (libssl-dev ships them on Debian)
+                   (defn find-static [file]
+                     (let [cands (concat (when openssl-root [(str openssl-root "/lib/" file)])
+                                         [(str/trim (:out (shell {:out :string :continue true}
+                                                                 (or (System/getenv "CC") "cc")
+                                                                 (str "-print-file-name=" file))))]
+                                         (map #(str % "/" file)
+                                              ["/usr/lib64" "/usr/lib" "/usr/local/lib" "/usr/local/lib64"]))]
+                       (some #(when (and (str/includes? % "/") (fs/exists? %)) (str (fs/canonicalize %))) cands))))
 
          h2o {:doc "fetch the pinned h2o commit into vendor/h2o (skipped when H2O_HOME is set or it is already there)"
               :task (let [home (System/getenv "H2O_HOME")]
@@ -108,37 +121,49 @@
 
          native {:doc "build the h2o shim (shared library and static archive) if its sources changed"
                  :depends [libh2o]
-                 :task (if (or (not (fs/exists? lib)) (not (fs/exists? archive))
-                               (seq (fs/modified-since lib ["native/h2o_jolt.c" "native/h2o_jolt.h" h2o-archive])))
-                         (let [cc  (or (System/getenv "CC") "cc")
-                               obj (str h2o-build "/h2o_jolt.o")
-                               all (str h2o-build "/h2o_jolt_all.o")]
-                           (apply shell cc "-O2" "-fPIC" "-c" "-DH2O_USE_LIBUV=0" "-Inative"
-                                  (str "-I" h2o-dir "/include")
-                                  (str "-I" h2o-dir "/deps/picotls/include")
-                                  (str "-I" h2o-dir "/deps/quicly/include")
-                                  (concat (when openssl-root [(str "-I" openssl-root "/include")])
-                                          ["native/h2o_jolt.c" "-o" obj]))
+                 :task (do
+                         (if (or (not (fs/exists? lib)) (not (fs/exists? archive))
+                                 (seq (fs/modified-since lib ["native/h2o_jolt.c" "native/h2o_jolt.h" h2o-archive])))
+                           (let [cc  (or (System/getenv "CC") "cc")
+                                 obj (str h2o-build "/h2o_jolt.o")
+                                 all (str h2o-build "/h2o_jolt_all.o")]
+                             (apply shell cc "-O2" "-fPIC" "-c" "-DH2O_USE_LIBUV=0" "-Inative"
+                                    (str "-I" h2o-dir "/include")
+                                    (str "-I" h2o-dir "/deps/picotls/include")
+                                    (str "-I" h2o-dir "/deps/quicly/include")
+                                    (concat (when openssl-root [(str "-I" openssl-root "/include")])
+                                            ["native/h2o_jolt.c" "-o" obj]))
                            ;; one relocatable object: the shim plus the h2o
                            ;; members it pulls in, with everything but hj_*
                            ;; made local so h2o's (and picotls') symbols cannot
                            ;; clash with another library in the process
-                           (if mac?
-                             (shell "ld" "-r" "-exported_symbol" "_hj_*" obj h2o-archive "-o" all)
-                             (do (shell "ld" "-r" obj h2o-archive "-o" all)
-                                 (shell "objcopy" "-w" "--keep-global-symbol=hj_*" all)))
-                           (shell "strip" (if mac? "-S" "-g") all)
-                           (fs/delete-if-exists archive)
-                           (shell "ar" "rcs" archive all)
-                           (apply shell cc "-shared" all
-                                  (concat (when openssl-root [(str "-L" openssl-root "/lib")])
-                                          ["-lssl" "-lcrypto" "-lpthread" "-lm" "-o" lib]))
-                           (println "built:" lib archive))
-                         (println "up to date:" lib archive))}
+                             (if mac?
+                               (shell "ld" "-r" "-exported_symbol" "_hj_*" obj h2o-archive "-o" all)
+                               (do (shell "ld" "-r" obj h2o-archive "-o" all)
+                                   (shell "objcopy" "-w" "--keep-global-symbol=hj_*" all)))
+                             (shell "strip" (if mac? "-S" "-g") all)
+                             (fs/delete-if-exists archive)
+                             (shell "ar" "rcs" archive all)
+                             (apply shell cc "-shared" all
+                                    (concat (when openssl-root [(str "-L" openssl-root "/lib")])
+                                            ["-lssl" "-lcrypto" "-lpthread" "-lm" "-o" lib]))
+                             (println "built:" lib archive))
+                           (println "up to date:" lib archive))
+                 ;; copy the static OpenSSL for `jolt build`; run/repl don't need it
+                         (fs/create-dirs "native/openssl")
+                         (doseq [f ["libssl.a" "libcrypto.a"]
+                                 :let [dest (str "native/openssl/" f)]
+                                 :when (not (fs/exists? dest))]
+                           (if-let [src (find-static f)]
+                             (do (fs/copy src dest) (println "copied:" src "->" dest))
+                             (binding [*out* *err*]
+                               (println "h2o-jolt: no static" f "found; `jolt build` needs one"
+                                        "(install the OpenSSL development package, or set OPENSSL_ROOT_DIR)")))))}
 
          clean {:doc "remove build output (keeps vendor/h2o)"
                 :task (do (fs/delete-tree h2o-build)
                           (fs/delete-if-exists lib)
-                          (fs/delete-if-exists archive))}
+                          (fs/delete-if-exists archive)
+                          (fs/delete-tree "native/openssl"))}
 
          test {:doc "run the tests" :depends [native] :task (shell "jolt -M:test")}}}

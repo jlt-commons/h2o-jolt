@@ -9,6 +9,7 @@ native/build/
 native/libh2o_jolt.so
 native/libh2o_jolt.dylib
 native/libh2o_jolt.a
+native/openssl/
 .jolt-native-build.lock
 
 # jolt build cache and nREPL log
