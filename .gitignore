@@ -1,0 +1,23 @@
+.clj-kondo/
+.lsp/
+.cpcache/
+.nrepl-port
+.DS_Store
+
+# native build output; `jolt native` regenerates it
+native/build/
+native/libh2o_jolt.so
+native/libh2o_jolt.dylib
+native/libh2o_jolt.a
+.jolt-native-build.lock
+
+# jolt build cache and nREPL log
+.jolt/
+
+# h2o fetched by `jolt native` when H2O_HOME is unset
+vendor/
+
+# agent tooling
+.claude/
+CLAUDE.md
+.dirge/

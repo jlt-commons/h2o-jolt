@@ -1,0 +1,144 @@
+{;; :build on :jolt/native (auto-building the shim in a gitlib checkout) needs
+ ;; 0.8.26; key-by-key reconciliation of native specs needs 0.8.31.
+ :jolt/min-version "0.8.31"
+
+ :paths ["src"]
+
+ ;; h2o-jolt is a Ring adapter over the h2o HTTP server (HTTP/1.1, HTTP/2 and
+ ;; TLS). h2o's event loop runs on its own pthreads inside a small C shim
+ ;; (native/h2o_jolt.c) that hands requests to jolt worker threads through a
+ ;; queue, so nothing ever calls back into jolt from C.
+ ;;
+ ;; The shim is partially linked (ld -r) with the static libh2o-evloop, so only
+ ;; the h2o objects it uses come along and only its hj_* symbols stay global.
+ ;; That one object becomes both the shared library run/repl load and the
+ ;; archive `jolt build` links into a binary. H2O_HOME names an h2o checkout;
+ ;; without it the pinned commit is fetched into vendor/h2o. Building needs
+ ;; git, cmake, a C compiler, perl and the OpenSSL headers.
+ ;;
+ ;; :build names the task that produces the library, so a project that pulls
+ ;; h2o-jolt as a git dep gets it built in the checkout on first use.
+ :jolt/native [{:name   "h2o_jolt"
+                :darwin ["native/libh2o_jolt.dylib"]
+                :linux  ["native/libh2o_jolt.so"]
+                :build  "native"
+                :static {:archive "native/libh2o_jolt.a"}}
+               ;; OpenSSL, which the shim calls into. run/repl get it through
+               ;; the shared library's own dependencies; these specs are what
+               ;; `jolt build` links. Homebrew's OpenSSL is keg-only, so on
+               ;; macOS the libdir is named (override it in deps.local.edn on
+               ;; an Intel Mac: /usr/local/opt/openssl@3/lib).
+               {:name    "ssl"
+                :darwin  ["libssl.3.dylib" "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib"
+                          "/usr/local/opt/openssl@3/lib/libssl.3.dylib"]
+                :linux   ["libssl.so.3" "libssl.so"]
+                :static  {:darwin {:lib "ssl" :libdir "/opt/homebrew/opt/openssl@3/lib"}
+                          :linux  {:lib "ssl"}}}
+               {:name    "crypto"
+                :darwin  ["libcrypto.3.dylib" "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib"
+                          "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib"]
+                :linux   ["libcrypto.so.3" "libcrypto.so"]
+                :static  {:darwin {:lib "crypto" :libdir "/opt/homebrew/opt/openssl@3/lib"}
+                          :linux  {:lib "crypto"}}}]
+
+ ;; StreamableResponseBody, so any body a Ring library hands back (a record,
+ ;; a reify) can be written the way Ring's Jetty adapter writes it.
+ :deps {ring/ring-core-protocols {:git/url "https://github.com/ring-clojure/ring"
+                                  :git/tag "1.15.5"
+                                  :git/sha "75914ca942330ae6f8499b0ab9adda4664ad5f1b"
+                                  :deps/root "ring-core-protocols"}}
+
+ :aliases {:test {:extra-paths ["test"]
+                  :main-opts   ["-m" "h2o-jolt.test-runner"]}}
+
+ :tasks {:requires ([babashka.fs :as fs]
+                    [clojure.string :as str])
+         :init (do (def mac? (boolean (re-find #"^Mac" (System/getProperty "os.name"))))
+                   (def lib (str "native/libh2o_jolt." (if mac? "dylib" "so")))
+                   (def archive "native/libh2o_jolt.a")
+                   ;; the h2o commit h2o-jolt is developed and tested against
+                   (def h2o-ref "18a1f0f0d08eafc648af9373b088a364ed29e61b")
+                   (def h2o-dir (or (System/getenv "H2O_HOME") "vendor/h2o"))
+                   (def h2o-build "native/build")
+                   (def h2o-archive (str h2o-build "/libh2o-evloop.a"))
+                   ;; OpenSSL for the shim's own compile; h2o's CMake finds
+                   ;; Homebrew's by itself
+                   (def openssl-root
+                     (or (System/getenv "OPENSSL_ROOT_DIR")
+                         (when mac?
+                           (some (fn [p] (when (fs/exists? (str p "/include/openssl/ssl.h")) p))
+                                 ["/opt/homebrew/opt/openssl@3" "/usr/local/opt/openssl@3"
+                                  "/opt/homebrew/opt/openssl" "/usr/local/opt/openssl"])))))
+
+         h2o {:doc "fetch the pinned h2o commit into vendor/h2o (skipped when H2O_HOME is set or it is already there)"
+              :task (let [home (System/getenv "H2O_HOME")]
+                      (cond
+                        home
+                        (when-not (fs/exists? (str home "/include/h2o.h"))
+                          (throw (ex-info (str "H2O_HOME=" home " has no include/h2o.h; point it at an h2o checkout") {})))
+
+                        (fs/exists? "vendor/h2o/include/h2o.h")
+                        (println "h2o: up to date")
+
+                        :else
+                        (do (fs/create-dirs "vendor/h2o")
+                            (shell {:dir "vendor/h2o"} "git" "init" "-q")
+                            (shell {:dir "vendor/h2o"} "git" "fetch" "-q" "--depth" "1"
+                                   "https://github.com/h2o/h2o.git" h2o-ref)
+                            (shell {:dir "vendor/h2o"} "git" "checkout" "-q" "FETCH_HEAD"))))}
+
+         libh2o {:doc "build h2o's static evloop library into native/build"
+                 :depends [h2o]
+                 :task (if (fs/exists? h2o-archive)
+                         (println "up to date:" h2o-archive)
+                         (do (fs/create-dirs h2o-build)
+                             (apply shell "cmake" "-S" h2o-dir "-B" h2o-build
+                                    "-DCMAKE_BUILD_TYPE=Release"
+                                    "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+                                    "-DBUILD_SHARED_LIBS=OFF"
+                                    "-DWITH_MRUBY=OFF" "-DDISABLE_LIBUV=ON"
+                                    "-DWITH_BROTLI=OFF" "-DWITH_ZSTD=OFF"
+                                    "-DWITH_DTRACE=OFF" "-DWITH_IO_URING=OFF"
+                                    "-DWITH_AEGIS=OFF" "-DWITH_KTLS=OFF"
+                                    "-DWITH_FUSION=OFF" "-DWITH_CCACHE=OFF"
+                                    "-DCMAKE_DISABLE_FIND_PACKAGE_WSLAY=ON"
+                                    (if openssl-root [(str "-DOPENSSL_ROOT_DIR=" openssl-root)] []))
+                             (shell "cmake" "--build" h2o-build "--target" "libh2o-evloop" "--parallel"
+                                    (str (.availableProcessors (Runtime/getRuntime))))))}
+
+         native {:doc "build the h2o shim (shared library and static archive) if its sources changed"
+                 :depends [libh2o]
+                 :task (if (or (not (fs/exists? lib)) (not (fs/exists? archive))
+                               (seq (fs/modified-since lib ["native/h2o_jolt.c" "native/h2o_jolt.h" h2o-archive])))
+                         (let [cc  (or (System/getenv "CC") "cc")
+                               obj (str h2o-build "/h2o_jolt.o")
+                               all (str h2o-build "/h2o_jolt_all.o")]
+                           (apply shell cc "-O2" "-fPIC" "-c" "-DH2O_USE_LIBUV=0" "-Inative"
+                                  (str "-I" h2o-dir "/include")
+                                  (str "-I" h2o-dir "/deps/picotls/include")
+                                  (str "-I" h2o-dir "/deps/quicly/include")
+                                  (concat (when openssl-root [(str "-I" openssl-root "/include")])
+                                          ["native/h2o_jolt.c" "-o" obj]))
+                           ;; one relocatable object: the shim plus the h2o
+                           ;; members it pulls in, with everything but hj_*
+                           ;; made local so h2o's (and picotls') symbols cannot
+                           ;; clash with another library in the process
+                           (if mac?
+                             (shell "ld" "-r" "-exported_symbol" "_hj_*" obj h2o-archive "-o" all)
+                             (do (shell "ld" "-r" obj h2o-archive "-o" all)
+                                 (shell "objcopy" "-w" "--keep-global-symbol=hj_*" all)))
+                           (shell "strip" (if mac? "-S" "-g") all)
+                           (fs/delete-if-exists archive)
+                           (shell "ar" "rcs" archive all)
+                           (apply shell cc "-shared" all
+                                  (concat (when openssl-root [(str "-L" openssl-root "/lib")])
+                                          ["-lssl" "-lcrypto" "-lpthread" "-lm" "-o" lib]))
+                           (println "built:" lib archive))
+                         (println "up to date:" lib archive))}
+
+         clean {:doc "remove build output (keeps vendor/h2o)"
+                :task (do (fs/delete-tree h2o-build)
+                          (fs/delete-if-exists lib)
+                          (fs/delete-if-exists archive))}
+
+         test {:doc "run the tests" :depends [native] :task (shell "jolt -M:test")}}}
